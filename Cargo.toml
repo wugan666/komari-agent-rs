@@ -1,0 +1,29 @@
+[package]
+name = "komari-agent-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Slim Linux agent for Komari (metrics and ping only)"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "komari-agent-rs"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+libc = "0.2.192"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = "1.0.157"
+sha2 = { version = "0.11.3", default-features = false }
+socket2 = { version = "0.6.7", features = ["all"] }
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+webpki-roots = "1.0.12"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
