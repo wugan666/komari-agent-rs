@@ -202,7 +202,7 @@ impl Config {
 
 fn print_help() {
     println!(
-        "komari-agent-rs {} - slim Komari agent (metrics and ping only)\n",
+        "komari-agent-rs {} - Komari agent for Linux (Rust)\n",
         crate::VERSION
     );
     println!("Usage: komari-agent-rs -e <endpoint> -t <token> [flags]\n");
@@ -219,8 +219,9 @@ fn print_help() {
         );
     }
     println!("  {:<34} print the version", "-v, --version");
-    println!("\nNot supported (accepted and ignored): remote terminal, command execution,");
-    println!("file management, --month-rotate, --gpu, --zfs-pools, --disk-total, --custom-dns.");
+    println!(
+        "\nCommands: list-disk (show disks and the reported usage), check-mem (memory figures)."
+    );
 }
 
 pub fn load(args: &[String]) -> Result<Loaded, String> {
@@ -342,32 +343,6 @@ pub fn load(args: &[String]) -> Result<Loaded, String> {
     cfg.endpoint = cfg.endpoint.trim().trim_end_matches('/').to_string();
     let _ = EXTRAS.set(extras);
     Ok(Loaded::Run(cfg))
-}
-
-pub fn warn_unsupported(cfg: &Config) {
-    let mut ignored = Vec::new();
-    if cfg.month_rotate != 0 {
-        ignored.push("--month-rotate (the panel's traffic ledger covers monthly totals)");
-    }
-    if cfg.enable_gpu {
-        ignored.push("--gpu");
-    }
-    if !cfg.zfs_pools.is_empty() {
-        ignored.push("--zfs-pools");
-    }
-    if !cfg.disk_total.is_empty() {
-        ignored.push("--disk-total");
-    }
-    if !cfg.custom_dns.is_empty() {
-        ignored.push("--custom-dns (the system resolver is used)");
-    }
-    if cfg.cgroup_cpu {
-        ignored.push("--cgroup-cpu");
-    }
-    for option in ignored {
-        log!("WARNING: {option} is not supported by komari-agent-rs and is ignored");
-    }
-    log!("Remote control (terminal, commands, files) is not available in komari-agent-rs");
 }
 
 /// Makes the configuration available to every thread for the process lifetime.

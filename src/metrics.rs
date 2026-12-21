@@ -21,7 +21,7 @@ pub fn init(cfg: &Config) {
     };
     let _ = PROC_ROOT.set(root);
     // Prime the CPU and network samples so the first report has real deltas.
-    let _ = cpu_usage();
+    let _ = cpu_percent(cfg);
     let _ = network(cfg);
 }
 
@@ -41,7 +41,7 @@ fn read_proc(rel: &str) -> Option<String> {
 
 pub fn report(cfg: &Config) -> Value {
     let mut message = String::new();
-    let cpu = cpu_usage().max(0.001);
+    let cpu = cpu_percent(cfg).max(0.001);
     let (ram, swap) = memory(cfg);
     let (l1, l5, l15) = load();
     let (disk_total, disk_used) = disk(cfg);
@@ -66,7 +66,7 @@ pub fn report(cfg: &Config) -> Value {
             0
         }
     };
-    json!({
+    let mut data = json!({
         "cpu": {"usage": cpu},
         "ram": {"total": ram.0, "used": ram.1},
         "swap": {"total": swap.0, "used": swap.1},
@@ -77,7 +77,13 @@ pub fn report(cfg: &Config) -> Value {
         "uptime": uptime,
         "process": process_count(),
         "message": message,
-    })
+    });
+    if cfg.enable_gpu {
+        if let Some(gpu) = crate::gpu::report() {
+            data["gpu"] = gpu;
+        }
+    }
+    data
 }
 
 // ---------------------------------------------------------------- CPU usage
@@ -121,6 +127,124 @@ pub fn cpu_usage() -> f64 {
     };
     *last = Some((busy, total));
     pct
+}
+
+// ---------------------------------------------------------------- cgroup CPU
+
+/// CPUs this process may run on (Go's runtime.NumCPU).
+fn num_cpu() -> usize {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+            let n = libc::CPU_COUNT(&set);
+            if n > 0 {
+                return n as usize;
+            }
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+/// Container CPU from the mounted cgroup hierarchy: (usage ns, cores).
+fn read_container_cpu(root: &str, cpus: usize) -> Option<(u64, f64)> {
+    let read = |p: &str| {
+        fs::read_to_string(format!("{root}/{p}"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    let mut cores = cpus as f64;
+    let usage: u64;
+    let (mut quota, mut period) = (String::new(), String::new());
+    let cpuset;
+    let stat = read("cpu.stat");
+    if !stat.is_empty() {
+        let line = stat
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>())
+            .find(|f| f.len() == 2 && f[0] == "usage_usec")?;
+        let us: u64 = line[1].parse().ok()?;
+        usage = us.checked_mul(1000)?;
+        let max = read("cpu.max");
+        if !max.is_empty() {
+            let f: Vec<&str> = max.split_whitespace().collect();
+            if f.len() != 2 {
+                return None;
+            }
+            quota = f[0].to_string();
+            period = f[1].to_string();
+        }
+        cpuset = read("cpuset.cpus.effective");
+    } else {
+        // cgroup v1 can mount cpu and cpuacct separately or together.
+        let counter = ["cpuacct/", "cpu,cpuacct/", "cpuacct,cpu/"]
+            .iter()
+            .map(|d| read(&format!("{d}cpuacct.usage")))
+            .find(|c| !c.is_empty())
+            .unwrap_or_default();
+        usage = counter.parse().ok()?;
+        for dir in ["cpu/", "cpu,cpuacct/", "cpuacct,cpu/"] {
+            quota = read(&format!("{dir}cpu.cfs_quota_us"));
+            if !quota.is_empty() {
+                period = read(&format!("{dir}cpu.cfs_period_us"));
+                break;
+            }
+        }
+        cpuset = read("cpuset/cpuset.cpus");
+    }
+    if !quota.is_empty() && quota != "max" && quota != "-1" {
+        let q: u64 = quota.parse().ok()?;
+        let p: u64 = period.parse().ok()?;
+        if q == 0 || p == 0 {
+            return None;
+        }
+        cores = cores.min(q as f64 / p as f64);
+    }
+    if !cpuset.is_empty() {
+        let mut count = 0i64;
+        for span in cpuset.split(',') {
+            let (a, b) = span
+                .split_once('-')
+                .map_or((span, None), |(a, b)| (a, Some(b)));
+            let lo: i64 = a.parse().ok().filter(|v| *v >= 0)?;
+            let hi = match b {
+                Some(b) => b.parse::<i64>().ok().filter(|v| *v >= lo)?,
+                None => lo,
+            };
+            count += hi - lo + 1;
+        }
+        cores = cores.min(count as f64);
+    }
+    (cores > 0.0).then_some((usage, cores))
+}
+
+static CGROUP_LAST: Mutex<Option<(Instant, u64, f64)>> = Mutex::new(None);
+
+fn cgroup_cpu_usage() -> Option<f64> {
+    let mut last = CGROUP_LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((usage, cores)) = read_container_cpu("/sys/fs/cgroup", num_cpu()) else {
+        *last = None;
+        return None;
+    };
+    let now = Instant::now();
+    let prev = last.replace((now, usage, cores));
+    let (at, prev_usage, prev_cores) = prev?;
+    let elapsed = now.duration_since(at).as_nanos() as f64;
+    if elapsed <= 0.0 || usage < prev_usage || cores <= 0.0 || cores != prev_cores {
+        return None;
+    }
+    Some((100.0 * (usage - prev_usage) as f64 / elapsed / cores).min(100.0))
+}
+
+/// CPU usage, from the container's cgroup with --cgroup-cpu when available.
+pub fn cpu_percent(cfg: &Config) -> f64 {
+    if cfg.cgroup_cpu {
+        if let Some(pct) = cgroup_cpu_usage() {
+            return pct;
+        }
+    }
+    cpu_usage()
 }
 
 // ---------------------------------------------------------------- memory
@@ -430,33 +554,66 @@ fn physical_mounts() -> Vec<Mount> {
 /// Returns (total, used) bytes across physical filesystems, counting each
 /// device once (the mount reporting the largest total wins).
 pub fn disk(cfg: &Config) -> (u64, u64) {
+    use crate::disk_extra as dx;
     let custom = include_mountpoints(cfg);
-    if !custom.is_empty() {
-        return custom
+    let zfs = dx::has_zfs_pools_config(&cfg.zfs_pools);
+    // statvfs figures, replaced by the btrfs qgroup quota when one applies.
+    let usage = |mountpoint: &str| {
+        let (total, used) = statvfs(mountpoint)?;
+        Some(
+            match dx::btrfs_quota_for(mountpoint, cfg.disable_btrfs_quota) {
+                Some((limit, qused)) => dx::quota_or_statfs(total, used, limit, qused),
+                None => (total, used),
+            },
+        )
+    };
+    let (total, used) = if !custom.is_empty() || zfs {
+        let mut sum = custom
             .iter()
-            .filter_map(|m| statvfs(m))
+            .filter_map(|m| usage(m))
             .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-    }
-    let mut by_device: HashMap<String, (u64, u64)> = HashMap::new();
-    for m in physical_mounts() {
-        let Some(usage) = statvfs(&m.mountpoint) else {
-            continue;
-        };
-        let entry = by_device.entry(device_key(&m)).or_insert(usage);
-        if usage.0 > entry.0 {
-            *entry = usage;
+        if zfs {
+            match dx::zfs_pool_disk_usage(&cfg.zfs_pools) {
+                Err(e) => dx::log_zfs_warning(&format!("Failed to query ZFS pools: {e}")),
+                Ok((t, u, warning)) => {
+                    sum = (sum.0 + t, sum.1 + u);
+                    if warning.is_empty() {
+                        dx::clear_zfs_warning();
+                    } else {
+                        dx::log_zfs_warning(&warning);
+                    }
+                }
+            }
         }
+        sum
+    } else {
+        let mut by_device: HashMap<String, (u64, u64)> = HashMap::new();
+        for m in physical_mounts() {
+            let figures = if m.fstype.eq_ignore_ascii_case("btrfs") {
+                usage(&m.mountpoint)
+            } else {
+                statvfs(&m.mountpoint)
+            };
+            let Some(figures) = figures else {
+                continue;
+            };
+            let entry = by_device.entry(device_key(&m)).or_insert(figures);
+            if figures.0 > entry.0 {
+                *entry = figures;
+            }
+        }
+        by_device
+            .values()
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    };
+    if cfg.disk_total.trim().is_empty() {
+        return (total, used);
     }
-    by_device
-        .values()
-        .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    dx::apply_disk_total(total, used, &cfg.disk_total, || disk_mountpoints(cfg))
 }
 
-pub fn disk_list(cfg: &Config) -> Vec<String> {
-    let custom = include_mountpoints(cfg);
-    if !custom.is_empty() {
-        return custom;
-    }
+/// Physical partitions, one per device (the shortest mountpoint), sorted.
+fn default_partitions() -> Vec<Mount> {
     let mut by_device: HashMap<String, Mount> = HashMap::new();
     for m in read_mounts().into_iter().filter(is_physical) {
         let key = device_key(&m);
@@ -467,12 +624,52 @@ pub fn disk_list(cfg: &Config) -> Vec<String> {
             }
         }
     }
-    let mut list: Vec<String> = by_device
-        .values()
-        .map(|m| format!("{} ({})", m.mountpoint, m.fstype))
-        .collect();
-    list.sort();
+    let mut list: Vec<Mount> = by_device.into_values().collect();
+    list.sort_by(|a, b| {
+        format!("{} ({})", a.mountpoint, a.fstype).cmp(&format!("{} ({})", b.mountpoint, b.fstype))
+    });
     list
+}
+
+/// Mountpoints that --disk-total measures (Go's DiskMountpoints).
+pub fn disk_mountpoints(cfg: &Config) -> Vec<String> {
+    let custom = include_mountpoints(cfg);
+    if !custom.is_empty() {
+        return custom;
+    }
+    if crate::disk_extra::has_zfs_pools_config(&cfg.zfs_pools) {
+        return Vec::new();
+    }
+    default_partitions()
+        .into_iter()
+        .map(|m| m.mountpoint)
+        .collect()
+}
+
+/// Every mount as (mountpoint, fstype), for list-disk.
+pub fn all_partitions() -> Vec<(String, String)> {
+    read_mounts()
+        .into_iter()
+        .map(|m| (m.mountpoint, m.fstype))
+        .collect()
+}
+
+pub fn disk_list(cfg: &Config) -> Vec<String> {
+    let mut list = include_mountpoints(cfg);
+    if crate::disk_extra::has_zfs_pools_config(&cfg.zfs_pools) {
+        match crate::disk_extra::zfs_disk_list(&cfg.zfs_pools) {
+            Ok(pools) => list.extend(pools),
+            Err(e) => log!("Failed to get disk list: {e}"),
+        }
+        return list;
+    }
+    if !list.is_empty() {
+        return list;
+    }
+    default_partitions()
+        .into_iter()
+        .map(|m| format!("{} ({})", m.mountpoint, m.fstype))
+        .collect()
 }
 
 // ---------------------------------------------------------------- network
@@ -545,6 +742,11 @@ fn should_include(name: &str, include: &[String], exclude: &[String]) -> bool {
     include.is_empty()
 }
 
+/// All interfaces as (name, rx_bytes, tx_bytes).
+pub fn net_counters() -> Result<Vec<(String, u64, u64)>, String> {
+    net_dev()
+}
+
 fn net_dev() -> Result<Vec<(String, u64, u64)>, String> {
     let text = read_proc("net/dev").ok_or("failed to read net/dev")?;
     let mut out = Vec::new();
@@ -606,6 +808,24 @@ pub fn network(cfg: &Config) -> Result<(u64, u64, u64, u64), String> {
         }
     }
     *last = Some(NetState { at: now, counters });
+    drop(last);
+    if cfg.month_rotate != 0 {
+        // Totals since the last monthly reset; speeds still come from counters.
+        crate::netstatic::start_or_continue();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let reset = crate::netstatic::last_reset(cfg.month_rotate, now);
+        let (mut month_up, mut month_down) = (0u64, 0u64);
+        for (name, (tx, rx)) in crate::netstatic::totals_between(reset.max(0) as u64, now as u64) {
+            if should_include(&name, &include, &exclude) {
+                month_up += tx;
+                month_down += rx;
+            }
+        }
+        return Ok((month_up, month_down, up, down));
+    }
     Ok((total_up, total_down, up, down))
 }
 

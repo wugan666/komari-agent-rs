@@ -2,27 +2,30 @@
 //! fallback, event handling and basic info uploads.
 
 use crate::config::Config;
-use crate::{metrics, netio, ping, timefmt};
+use crate::ws::{self, Ws, is_timeout, to_ws};
+use crate::{http, metrics, netio, ping, task, terminal, timefmt};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use tungstenite::client::IntoClientRequest;
-use tungstenite::handshake::HandshakeError;
-use tungstenite::protocol::WebSocketConfig;
-use tungstenite::{Message, WebSocket};
+use tungstenite::Message;
 
-type Ws = WebSocket<netio::Stream>;
-
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(35);
+pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(35);
 const HEARTBEAT: Duration = Duration::from_secs(30);
-const UNSUPPORTED: &str = "Remote control is not available in komari-agent-rs (slim agent).";
-const PULL_CAPABILITIES: &[&str] = &["ping", "message", "event", "startup_config"];
+const PULL_CAPABILITIES: &[&str] = &[
+    "exec",
+    "ping",
+    "message",
+    "event",
+    "terminal",
+    "file",
+    "startup_config",
+    "switch_version",
+];
 
 static ACKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SEEN: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
@@ -34,14 +37,6 @@ fn rpc_url(cfg: &Config) -> String {
         cfg.endpoint,
         netio::encode(&cfg.token)
     )
-}
-
-fn to_ws(url: &str) -> String {
-    match url.split_once("://") {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => format!("wss://{rest}"),
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => format!("ws://{rest}"),
-        _ => url.to_string(),
-    }
 }
 
 fn gzip(data: &[u8]) -> Option<Vec<u8>> {
@@ -67,26 +62,18 @@ pub fn post_v2(cfg: &Config, payload: &Value, timeout: Duration) -> Result<Value
     } else {
         gzip(&raw)
     };
-    let mut request = netio::control_agent(cfg)
-        .post(rpc_url(cfg))
-        .header("Content-Type", "application/json");
+    let url = rpc_url(cfg);
+    let mut request = http::Request::post(url).header("Content-Type", "application/json");
     if compressed.is_some() {
         request = request.header("Content-Encoding", "gzip");
     }
     let body = compressed.unwrap_or(raw);
-    let mut resp = request
-        .config()
-        .timeout_global(Some(timeout))
-        .build()
-        .send(&body[..])
+    let resp = request
+        .body(&body)
+        .send(&netio::Opts::control(cfg, timeout))
         .map_err(|e| e.to_string())?;
-    let status = resp.status().as_u16();
-    let text = resp
-        .body_mut()
-        .with_config()
-        .limit(16 << 20)
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
+    let status = resp.status;
+    let text = resp.into_string(16 << 20).map_err(|e| e.to_string())?;
     if status != 200 {
         return Err(format!("status code: {status},{}", snippet(&text)));
     }
@@ -112,7 +99,7 @@ pub fn post_v2(cfg: &Config, payload: &Value, timeout: Duration) -> Result<Value
     Ok(value)
 }
 
-fn notification(method: &str, params: Value) -> Value {
+pub fn notification(method: &str, params: Value) -> Value {
     json!({"jsonrpc": "2.0", "method": method, "params": params})
 }
 
@@ -144,7 +131,7 @@ fn basic_info(cfg: &Config) -> Value {
         "mem_total": mem_total,
         "swap_total": swap_total,
         "disk_total": metrics::disk(cfg).0,
-        "gpu_name": "",
+        "gpu_name": crate::gpu::gpu_name(),
         "virtualization": virtualization(),
         "version": crate::reported_version(),
     })
@@ -252,48 +239,18 @@ fn process_event(
         }
         "agent.exec" => {
             let task_id = str_param(params, "task_id").to_string();
-            if !task_id.is_empty() {
-                crate::spawn("task", move || {
-                    let payload = notification(
-                        "agent.taskResult",
-                        json!({"task_id": task_id, "result": UNSUPPORTED, "exit_code": -1, "finished_at": timefmt::rfc3339_now()}),
-                    );
-                    if let Err(e) = post_v2(cfg, &payload, CONTROL_TIMEOUT) {
-                        log!("Failed to upload task result: {e}");
-                    }
-                });
-            }
+            let command = str_param(params, "command").to_string();
+            crate::spawn("task", move || task::run(cfg, task_id, command));
             true
         }
-        "agent.terminal.request" => {
-            let request_id = str_param(params, "request_id").trim().to_string();
-            if request_id.is_empty() {
-                log!("bad v2 terminal params: empty request_id");
-                return false;
-            }
-            crate::spawn("terminal", move || refuse_terminal(cfg, &request_id));
-            true
-        }
+        "agent.terminal.request" => terminal::handle_request(cfg, params),
         "agent.message" | "agent.event" => {
             log!("received v2 {method}: {params}");
             true
         }
         "agent.file" => {
-            let result = json!({
-                "uuid": str_param(params, "uuid"),
-                "request_id": str_param(params, "request_id"),
-                "ok": false,
-                "error": UNSUPPORTED,
-            });
-            crate::spawn("file", move || {
-                if let Err(e) = post_v2(
-                    cfg,
-                    &notification("agent.file.result", result),
-                    CONTROL_TIMEOUT,
-                ) {
-                    log!("failed to return file operation result: {e}");
-                }
-            });
+            let params = params.clone();
+            crate::spawn("file", move || crate::files::handle(cfg, params));
             true
         }
         "agent.startupConfig" => {
@@ -316,9 +273,14 @@ fn process_event(
             true
         }
         "agent.switchVersion" => {
-            log!(
-                "Panel-driven version switching is not supported; komari-agent-rs updates itself from GitHub releases"
-            );
+            let Some(version) = params.get("version").and_then(Value::as_str) else {
+                log!("bad v2 switch version params: {params}");
+                return false;
+            };
+            let version = version.to_string();
+            crate::spawn("switch-version", move || {
+                crate::update::switch_version(cfg, &version)
+            });
             true
         }
         _ => {
@@ -365,50 +327,10 @@ pub fn send_ping_result(
     }
 }
 
-/// Tells the panel's terminal relay that this agent has no terminal.
-fn refuse_terminal(cfg: &Config, request_id: &str) {
-    let url = format!(
-        "{}/api/clients/terminal?token={}&id={}",
-        to_ws(&cfg.endpoint),
-        netio::encode(&cfg.token),
-        netio::encode(request_id)
-    );
-    match connect_ws(cfg, &url) {
-        Ok(mut ws) => {
-            let _ = ws.send(Message::text(r#"{"type":"terminate"}"#));
-            let _ = ws.close(None);
-            let _ = ws.flush();
-        }
-        Err(e) => log!("Failed to refuse terminal session {request_id}: {e}"),
-    }
-}
-
 // ---------------------------------------------------------------- WebSocket
 
 fn connect_ws(cfg: &Config, url: &str) -> Result<Ws, String> {
-    let parsed = netio::parse_url(url)?;
-    let stream =
-        netio::connect(&parsed, cfg, Duration::from_secs(15)).map_err(|e| e.to_string())?;
-    let request = url.into_client_request().map_err(|e| e.to_string())?;
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(16 << 20))
-        .max_frame_size(Some(16 << 20));
-    match tungstenite::client::client_with_config(request, stream, Some(config)) {
-        Ok((ws, _)) => Ok(ws),
-        Err(HandshakeError::Failure(tungstenite::Error::Http(resp))) => {
-            Err(format!("status code: {}", resp.status()))
-        }
-        Err(HandshakeError::Failure(e)) => Err(e.to_string()),
-        Err(HandshakeError::Interrupted(_)) => Err("WebSocket handshake timed out".into()),
-    }
-}
-
-/// Read timeouts (and signals interrupting a timed read) are not failures.
-fn is_timeout(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-    )
+    ws::connect(cfg, url).map_err(|e| e.message)
 }
 
 /// Runs one live WebSocket session until it fails.
@@ -620,22 +542,18 @@ pub fn auto_discovery(cfg: &mut Config) -> Result<(), String> {
         cfg.endpoint,
         netio::encode(&hostname())
     );
-    let mut resp = netio::control_agent(cfg)
-        .post(&url)
+    let body = json!({"key": cfg.auto_discovery_key}).to_string();
+    let resp = http::Request::post(url)
         .header("Content-Type", "application/json")
         .header(
             "Authorization",
-            &format!("Bearer {}", cfg.auto_discovery_key),
+            format!("Bearer {}", cfg.auto_discovery_key),
         )
-        .send(json!({"key": cfg.auto_discovery_key}).to_string())
+        .body(body.as_bytes())
+        .send(&netio::Opts::control(cfg, CONTROL_TIMEOUT))
         .map_err(|e| format!("failed to send register request: {e}"))?;
-    let status = resp.status().as_u16();
-    let text = resp
-        .body_mut()
-        .with_config()
-        .limit(1 << 20)
-        .read_to_string()
-        .unwrap_or_default();
+    let status = resp.status;
+    let text = resp.into_string(1 << 20).unwrap_or_default();
     if status != 200 {
         return Err(format!(
             "register request failed with status {status}: {}",

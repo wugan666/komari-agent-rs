@@ -215,16 +215,19 @@ fn http(target: &str) -> Result<u64, String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         url = format!("http://{url}");
     }
+    // Like the Go agent: no proxy, system resolver, certificate checks on.
+    let opts = crate::netio::Opts {
+        proxy: false,
+        custom_dns: false,
+        ..crate::netio::Opts::verified(TIMEOUT)
+    };
     let start = Instant::now();
-    let resp = crate::netio::ping_agent()
-        .get(&url)
-        .config()
-        .timeout_global(Some(TIMEOUT))
-        .build()
-        .call()
+    let resp = crate::http::Request::get(url)
+        .total(TIMEOUT)
+        .send(&opts)
         .map_err(|e| e.to_string())?;
     let latency = start.elapsed().as_millis() as u64;
-    if (200..400).contains(&resp.status().as_u16()) {
+    if (200..400).contains(&resp.status) {
         Ok(latency)
     } else {
         Err("http status not ok".into())

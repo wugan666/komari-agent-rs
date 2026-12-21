@@ -1,19 +1,31 @@
-//! komari-agent-rs: a slim Linux agent for Komari.
+//! komari-agent-rs: the Komari agent for Linux, written in Rust.
 //!
-//! It reports metrics, basic host information and ping results over the same
-//! v2 protocol as the Go agent, and deliberately implements no remote control:
-//! no terminal, no command execution, no file management.
+//! It speaks the same v2 protocol as the Go agent and has the same features
+//! on Linux (metrics, ping tasks, web terminal, remote commands, file
+//! management, panel-driven updates) with a smaller memory footprint.
 
 #[macro_use]
 mod logging;
 mod agent;
+mod cli;
 mod config;
+mod disk_extra;
+mod dns;
+mod file_stream;
+mod files;
+mod gpu;
+mod http;
 mod metrics;
+mod motd;
 mod netio;
+mod netstatic;
 mod ping;
 mod secrets;
+mod task;
+mod terminal;
 mod timefmt;
 mod update;
+mod ws;
 
 use std::process::ExitCode;
 use std::thread;
@@ -30,7 +42,15 @@ pub fn reported_version() -> String {
 
 fn main() -> ExitCode {
     let _ = rustls::crypto::CryptoProvider::install_default((*netio::provider()).clone());
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let command = match args.first().map(String::as_str) {
+        Some(c @ ("list-disk" | "check-mem")) => {
+            let c = c.to_string();
+            args.remove(0);
+            Some(c)
+        }
+        _ => None,
+    };
     let cfg = match config::load(&args) {
         Ok(config::Loaded::Run(cfg)) => cfg,
         Ok(config::Loaded::Exit(code)) => return ExitCode::from(code),
@@ -41,6 +61,16 @@ fn main() -> ExitCode {
     };
     logging::set_secret(&cfg.token);
     logging::set_secret(&cfg.auto_discovery_key);
+    dns::set_custom_server(&cfg.custom_dns);
+    if let Some(command) = command {
+        let cfg = config::freeze(cfg);
+        metrics::init(cfg);
+        match command.as_str() {
+            "list-disk" => cli::list_disk(cfg),
+            _ => cli::check_mem(cfg),
+        }
+        return ExitCode::SUCCESS;
+    }
 
     // A token in the service file or the process arguments is readable by every
     // local user; move it into a root-only config file like the Go agent does.
@@ -50,7 +80,8 @@ fn main() -> ExitCode {
 
     log!("Komari Agent (Rust) {}", VERSION);
     log!("Repository: {}", REPO);
-    config::warn_unsupported(&cfg);
+    handle_signals();
+    motd::migrate_legacy();
 
     let mut cfg = cfg;
     if !cfg.auto_discovery_key.is_empty() {
@@ -76,6 +107,32 @@ fn main() -> ExitCode {
     loop {
         agent::run_connection(cfg);
         thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Saves state that must survive a restart, then exits.
+pub fn shutdown(code: i32) -> ! {
+    netstatic::stop();
+    std::process::exit(code)
+}
+
+/// SIGINT/SIGTERM end the agent gracefully (traffic statistics are saved).
+/// The signals are blocked before any thread starts and taken by sigwait;
+/// child processes get a clean signal mask from std::process.
+fn handle_signals() {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        spawn("signals", move || {
+            let mut sig = 0;
+            if libc::sigwait(&set, &mut sig) == 0 {
+                log!("shutting down gracefully...");
+                shutdown(0);
+            }
+        });
     }
 }
 
