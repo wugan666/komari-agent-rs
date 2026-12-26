@@ -22,6 +22,7 @@ pub fn init(cfg: &Config) {
     let _ = PROC_ROOT.set(root);
     // Prime the CPU and network samples so the first report has real deltas.
     let _ = cpu_percent(cfg);
+    let _ = cpu_steal();
     let _ = network(cfg);
 }
 
@@ -42,6 +43,7 @@ fn read_proc(rel: &str) -> Option<String> {
 pub fn report(cfg: &Config) -> Value {
     let mut message = String::new();
     let cpu = cpu_percent(cfg).max(0.001);
+    let steal = cpu_steal();
     let (ram, swap) = memory(cfg);
     let (l1, l5, l15) = load();
     let (disk_total, disk_used) = disk(cfg);
@@ -78,6 +80,9 @@ pub fn report(cfg: &Config) -> Value {
         "process": process_count(),
         "message": message,
     });
+    if let Some(steal) = steal {
+        data["cpu"]["steal"] = json!(steal);
+    }
     if cfg.enable_gpu {
         if let Some(gpu) = crate::gpu::report() {
             data["gpu"] = gpu;
@@ -90,7 +95,8 @@ pub fn report(cfg: &Config) -> Value {
 
 static CPU_LAST: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 
-fn cpu_times() -> Option<(f64, f64)> {
+/// (busy, total, steal) ticks since boot.
+fn cpu_times() -> Option<(f64, f64, f64)> {
     let text = read_proc("stat")?;
     let line = text.lines().find(|l| l.starts_with("cpu "))?;
     let v: Vec<f64> = line
@@ -106,11 +112,11 @@ fn cpu_times() -> Option<(f64, f64)> {
     // part of user/nice.
     let total: f64 = (0..8).map(get).sum();
     let busy = total - get(3) - get(4);
-    Some((busy, total))
+    Some((busy, total, get(7)))
 }
 
 pub fn cpu_usage() -> f64 {
-    let Some((busy, total)) = cpu_times() else {
+    let Some((busy, total, _)) = cpu_times() else {
         return 0.0;
     };
     let mut last = CPU_LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -127,6 +133,20 @@ pub fn cpu_usage() -> f64 {
     };
     *last = Some((busy, total));
     pct
+}
+
+static STEAL_LAST: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+
+/// Share of CPU time since the previous call that the hypervisor gave to other
+/// guests, in percent. None on the first call.
+fn cpu_steal() -> Option<f64> {
+    let (_, total, steal) = cpu_times()?;
+    let mut last = STEAL_LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let (prev_steal, prev_total) = last.replace((steal, total))?;
+    if total <= prev_total {
+        return None;
+    }
+    Some(((steal - prev_steal) / (total - prev_total) * 100.0).clamp(0.0, 100.0))
 }
 
 // ---------------------------------------------------------------- cgroup CPU
