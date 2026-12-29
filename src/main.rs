@@ -24,6 +24,7 @@ mod secrets;
 mod task;
 mod terminal;
 mod timefmt;
+mod tmux;
 mod update;
 mod ws;
 

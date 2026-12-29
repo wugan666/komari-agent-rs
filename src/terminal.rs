@@ -55,6 +55,8 @@ struct Meta {
     fg_process: String,
     cwd: String,
     shell_integration: bool,
+    /// PTY slave path: lets the app find its own client in `tmux list-clients`.
+    tty: String,
 }
 
 impl Meta {
@@ -77,6 +79,11 @@ impl Meta {
             }
         }
         m.insert("shell_integration".into(), self.shell_integration.into());
+        if !self.tty.is_empty() {
+            m.insert("tty".into(), self.tty.clone().into());
+        }
+        // This agent answers tmux control messages (see tmux.rs).
+        m.insert("tmux_rpc".into(), true.into());
         Value::Object(m)
     }
 }
@@ -210,6 +217,10 @@ impl Pty {
             return meta;
         }
         meta.pid = pid;
+        let mut ptn: libc::c_uint = 0;
+        if unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCGPTN, &mut ptn) } == 0 {
+            meta.tty = format!("/dev/pts/{ptn}");
+        }
         let mut fg = pid;
         let mut pgrp: libc::pid_t = 0;
         if unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCGPGRP, &mut pgrp) } == 0
@@ -967,6 +978,61 @@ fn close_ws(ws: &mut Ws) {
     let _ = ws.get_ref().tcp().shutdown(std::net::Shutdown::Both);
 }
 
+/// Runs `tmux <args>` off the connection thread and answers in a meta frame.
+fn handle_tmux(session: &Arc<Session>, cmd: &Value) {
+    // The id is echoed back, so an oversized one is ignored: the reply has to
+    // fit one frame of the controller.
+    let Some(id) = cmd["id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= crate::tmux::MAX_ID_BYTES)
+    else {
+        return;
+    };
+    let id = id.to_string();
+    // A non-string argument empties the list, which tmux::run rejects.
+    let args: Vec<String> = cmd["args"]
+        .as_array()
+        .and_then(|list| {
+            list.iter()
+                .map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let worker = session.clone();
+    let worker_id = id.clone();
+    let spawned = std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || reply_tmux(&worker, &worker_id, crate::tmux::run(&args)));
+    if spawned.is_err() {
+        let busy = crate::tmux::Reply {
+            code: -1,
+            out: String::new(),
+            err: "too many tmux requests".into(),
+        };
+        reply_tmux(session, &id, busy);
+    }
+}
+
+fn reply_tmux(session: &Session, id: &str, reply: crate::tmux::Reply) {
+    let ctl = {
+        let st = lock(&session.state);
+        if st.removed {
+            return;
+        }
+        match st.sink.as_ref() {
+            Some(s) => s.ctl.clone(),
+            None => return,
+        }
+    };
+    let mut meta = session.pty.inspect().to_json();
+    let mut tmux = json!({"id": id, "code": reply.code, "out": reply.out});
+    if !reply.err.is_empty() {
+        tmux["err"] = reply.err.into();
+    }
+    meta["tmux"] = tmux;
+    ctl.push_text(json!({"type": "meta", "meta": meta}).to_string());
+}
+
 /// Handles one control/data frame; false ends the connection loop.
 fn handle_message(session: &Arc<Session>, ctl: &ConnCtl, conn_id: u64, msg: Message) -> bool {
     match msg {
@@ -1013,6 +1079,10 @@ fn handle_message(session: &Arc<Session>, ctl: &ConnCtl, conn_id: u64, msg: Mess
                     if let Some(id) = cmd["id"].as_str().filter(|s| !s.is_empty()) {
                         ctl.push_text(json!({"type": "heartbeat", "id": id}).to_string());
                     }
+                }
+                "tmux" => {
+                    session.mark_active();
+                    handle_tmux(session, &cmd);
                 }
                 // Unknown control messages are ignored, never written to the PTY.
                 _ => {}
@@ -1288,7 +1358,83 @@ mod tests {
         };
         assert_eq!(
             m.to_json().to_string(),
-            r#"{"shell":"bash","shell_integration":false}"#
+            r#"{"shell":"bash","shell_integration":false,"tmux_rpc":true}"#
+        );
+    }
+
+    /// The whole path of a tmux request: the control frame comes in and the
+    /// reply leaves in a meta frame; an oversized id gets no reply.
+    #[test]
+    fn tmux_request_replies_in_meta() {
+        let (master, slave) = open_pty().unwrap();
+        let child =
+            spawn_on_pty("/bin/sh", &["-c".into(), "sleep 30".into()], &[], &slave).unwrap();
+        drop(slave);
+        let pid = child.id() as i32;
+        let ctl = Arc::new(ConnCtl {
+            waker: Waker::new().unwrap(),
+            texts: Mutex::new(Vec::new()),
+            close: AtomicBool::new(false),
+        });
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let session = Arc::new(Session {
+            id: "tmux-rpc".into(),
+            pty: Arc::new(Pty {
+                master,
+                child: Mutex::new(Some(child)),
+                pid,
+                shell: "/bin/sh".into(),
+                cmdline: "sh".into(),
+                shell_integration: false,
+            }),
+            retention: None,
+            state: Mutex::new(State {
+                sink: Some(Sink {
+                    id: 1,
+                    tx,
+                    ctl: ctl.clone(),
+                }),
+                ..State::default()
+            }),
+            cond: Condvar::new(),
+            input: Mutex::new(None),
+            input_rx: Mutex::new(None),
+        });
+
+        let socket = format!("komari-agent-rs-rpc-{}", std::process::id());
+        let request =
+            |id: &str| json!({"type": "tmux", "id": id, "args": ["-L", socket, "list-sessions"]});
+        handle_tmux(
+            &session,
+            &request(&"x".repeat(crate::tmux::MAX_ID_BYTES + 1)),
+        );
+        handle_tmux(&session, &request("q1"));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let frames = loop {
+            let frames = std::mem::take(&mut *lock(&ctl.texts));
+            if !frames.is_empty() {
+                break frames;
+            }
+            assert!(Instant::now() < deadline, "no tmux reply");
+            sleep(Duration::from_millis(20));
+        };
+        if let Some(mut child) = lock(&session.pty.child).take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let frame: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(frame["type"], "meta");
+        assert_eq!(frame["meta"]["tmux_rpc"], true);
+        // No server on that socket (or no tmux at all): the command fails, and
+        // the reply still names its request.
+        let reply = &frame["meta"]["tmux"];
+        assert_eq!(reply["id"], "q1");
+        assert_ne!(reply["code"], 0);
+        assert!(
+            reply["err"].as_str().is_some_and(|e| !e.is_empty()),
+            "{reply}"
         );
     }
 
