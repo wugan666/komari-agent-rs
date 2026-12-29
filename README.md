@@ -10,6 +10,7 @@ Komari 的 Rust 版 Agent，只支持 Linux。和 Go 版 [komari-agent](https://
 | 远程终端（会话保留与重连、Shell 集成）、远程命令、文件管理与分块传输 | ✅ | ✅ |
 | 三网回程（走远程命令） | ✅ | ✅ |
 | 终端里的 tmux 指令（手机客户端的 tmux 可视化面板） | ✅（0.2.2 起） | ✅（2.0.10 起） |
+| 终端里启动的 tmux、nohup 任务不随被控端重启或升级结束（systemd 下每个终端一个独立 scope） | ✅（0.2.3 起） | ✅（2.0.11 起） |
 | GPU、ZFS、btrfs 配额、磁盘总量覆盖、月度流量重置、自定义 DNS、cgroup CPU | ✅ | ✅ |
 | 面板「升级 Agent」、从面板下载更新 | ✅（0.2.0 起） | ✅ |
 | 平台 | Linux amd64 / arm64 / 386 / arm / riscv64 / loong64 | Linux、Windows、macOS、FreeBSD |

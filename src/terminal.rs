@@ -298,7 +298,7 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-fn look_path(name: &str) -> Option<PathBuf> {
+pub fn look_path(name: &str) -> Option<PathBuf> {
     if name.contains('/') {
         let p = PathBuf::from(name);
         return is_executable(&p).then_some(p);
@@ -581,7 +581,9 @@ fn new_pty(shell_integration: bool) -> io::Result<Pty> {
     let _ = set_size(master.as_raw_fd(), 80, 24);
     let mut args = vec![
         "-c".to_string(),
-        MOTD_PRELUDE.to_string(),
+        // In a systemd service the shell first moves into a scope of its own,
+        // so that what it starts outlives the agent: see scope.rs.
+        format!("{}{MOTD_PRELUDE}", crate::scope::prelude()),
         "komari-motd".to_string(),
         shell.clone(),
     ];
@@ -1455,5 +1457,156 @@ mod tests {
         }
         child.wait().unwrap();
         assert_eq!(String::from_utf8_lossy(&out), "ok");
+    }
+
+    fn tmux_has_session(socket: &str) -> bool {
+        Command::new("tmux")
+            .args(["-L", socket, "has-session", "-t", "x"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    /// The real thing: a terminal is opened inside a systemd service, tmux is
+    /// started in it, and the service's main process exits. A tmux server
+    /// that registered a scope is still there; the control (no registration)
+    /// is cleaned up with the service. Needs root and systemd, otherwise it
+    /// does nothing.
+    #[test]
+    fn terminal_survives_service_stop() {
+        if let Ok(socket) = std::env::var("KOMARI_SCOPE_TEST_SOCKET") {
+            let mode = std::env::var("KOMARI_SCOPE_TEST_MODE").unwrap_or_default();
+            return scope_test_child(&socket, &mode);
+        }
+        let tools = ["systemd-run", "busctl", "tmux"];
+        if unsafe { libc::geteuid() } != 0
+            || !Path::new("/run/systemd/system").exists()
+            || tools.iter().any(|t| look_path(t).is_none())
+        {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        // scope: started in the terminal; rpc: the app's panel has the agent
+        // create the session; plain: the control; hangup: the terminal is
+        // still open when the agent goes away, and since systemd no longer
+        // cleans up the shell, the hangup has to end it.
+        for mode in ["scope", "rpc", "plain", "hangup"] {
+            let unit = format!("komari-agent-rs-scope-test-{mode}-{}", std::process::id());
+            let home = std::env::temp_dir().join(&unit);
+            std::fs::create_dir_all(&home).unwrap();
+            // Keep first-run wizards and personal settings out of it.
+            for rc in [".zshrc", ".bashrc", ".profile"] {
+                std::fs::write(home.join(rc), "").unwrap();
+            }
+            let out = Command::new("systemd-run")
+                .args(["--wait", "--collect", "--quiet", "--pipe", "--unit", &unit])
+                .args(["--property", "RuntimeMaxSec=90"])
+                .arg(format!("--setenv=KOMARI_SCOPE_TEST_SOCKET={unit}"))
+                .arg(format!("--setenv=KOMARI_SCOPE_TEST_MODE={mode}"))
+                .arg(format!("--setenv=HOME={}", home.display()))
+                .arg(format!(
+                    "--setenv=PATH={}",
+                    std::env::var("PATH").unwrap_or_default()
+                ))
+                .arg(&exe)
+                .args(["--exact", "terminal::tests::terminal_survives_service_stop"])
+                .args(["--nocapture", "--test-threads=1"])
+                .output()
+                .unwrap();
+            // systemd-run --wait returns once the service is gone, and with it
+            // everything that was left in its cgroup.
+            let alive = tmux_has_session(&unit);
+            let _ = Command::new("tmux")
+                .args(["-L", &unit, "kill-server"])
+                .output();
+            let shell_pid = std::fs::read_to_string(home.join("shell.pid"));
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(
+                out.status.success(),
+                "{mode}: {}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if mode == "hangup" {
+                let proc = format!("/proc/{}", shell_pid.unwrap().trim());
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Path::new(&proc).exists() {
+                    assert!(Instant::now() < deadline, "shell {proc} is still running");
+                    sleep(Duration::from_millis(50));
+                }
+            } else {
+                assert_eq!(
+                    alive,
+                    mode != "plain",
+                    "{mode}: tmux server alive = {alive}"
+                );
+            }
+        }
+    }
+
+    /// Runs inside the transient service: opens a terminal the way the agent
+    /// does, starts tmux in it, and leaves.
+    fn scope_test_child(socket: &str, mode: &str) {
+        let scoped = mode != "plain";
+        crate::scope::ENABLED_IN_TESTS.store(scoped, Ordering::SeqCst);
+        let cgroup_of =
+            |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        let check_server = || {
+            let out = Command::new("tmux")
+                .args(["-L", socket, "display-message", "-p", "-t", "x", "#{pid}"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "tmux server did not start");
+            let cgroup = cgroup_of(String::from_utf8_lossy(&out.stdout).trim());
+            assert_eq!(cgroup.contains("komari-terminal-"), scoped, "{cgroup}");
+        };
+        if mode == "rpc" {
+            let args = [
+                "-L",
+                socket,
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                "x",
+            ];
+            let reply = crate::tmux::run(&args.map(String::from));
+            assert_eq!(reply.code, 0, "{}", reply.err);
+            return check_server();
+        }
+        let pty = new_pty(false).unwrap();
+        if mode == "hangup" {
+            // Leave as soon as the shell is in its scope, without ending it:
+            // the master closes and the shell gets SIGHUP.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cgroup_of(&pty.pid.to_string()).contains("komari-terminal-") {
+                assert!(Instant::now() < deadline, "shell never entered its scope");
+                sleep(Duration::from_millis(20));
+            }
+            let home = std::env::var("HOME").unwrap();
+            std::fs::write(Path::new(&home).join("shell.pid"), pty.pid.to_string()).unwrap();
+            return;
+        }
+        let line = format!("tmux -L {socket} -f /dev/null new-session -d -s x; exit\n");
+        (&pty.master).write_all(line.as_bytes()).unwrap();
+        // Read until the shell is gone and the slave side closes.
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut fds = libc::pollfd {
+            fd: pty.master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut buf = [0u8; 4096];
+        loop {
+            assert!(Instant::now() < deadline, "shell did not exit");
+            if unsafe { libc::poll(&mut fds, 1, 100) } <= 0 {
+                continue;
+            }
+            if unsafe { libc::read(fds.fd, buf.as_mut_ptr().cast(), buf.len()) } <= 0 {
+                break;
+            }
+        }
+        pty.kill();
+        check_server();
     }
 }

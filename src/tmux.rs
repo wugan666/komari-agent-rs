@@ -94,6 +94,11 @@ fn capture_in_thread<R: Read + Send + 'static>(
     rx
 }
 
+fn may_start_server(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_str(), "new-session" | "new" | "start-server" | "start"))
+}
+
 pub fn run(args: &[String]) -> Reply {
     if args.is_empty()
         || args.len() > MAX_ARGS
@@ -112,7 +117,27 @@ pub fn run(args: &[String]) -> Reply {
         .ok()
         .filter(|h| h.starts_with('/'))
         .unwrap_or_else(|| "/".to_string());
-    let mut child = match Command::new("tmux")
+    // A command that may start the tmux server moves into a scope of its own
+    // first: left in the agent's systemd service, the server would be killed
+    // with the agent's next restart (see scope.rs).
+    let prelude = if may_start_server(args) {
+        crate::scope::prelude()
+    } else {
+        String::new()
+    };
+    let mut cmd = if prelude.is_empty() {
+        Command::new("tmux")
+    } else {
+        if crate::terminal::look_path("tmux").is_none() {
+            return failed("tmux: not found");
+        }
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(prelude + r#"exec "$@""#)
+            .args(["komari-scope", "tmux"]);
+        cmd
+    };
+    let mut child = match cmd
         .args(args)
         // An agent started by hand inside a tmux pane would aim at that pane.
         .env_remove("TMUX")
@@ -191,6 +216,24 @@ mod tests {
         assert_eq!(run(&[]).code, CODE_FAILED);
         assert_eq!(run(&args(&["list-sessions\0"])).code, CODE_FAILED);
         assert_eq!(run(&vec![String::new(); MAX_ARGS + 1]).code, CODE_FAILED);
+    }
+
+    #[test]
+    fn commands_that_may_start_the_server() {
+        for list in [
+            &["new-session", "-d", "-s", "x"][..],
+            &["-u", "new", "-A"],
+            &["start-server"],
+        ] {
+            assert!(may_start_server(&args(list)), "{list:?}");
+        }
+        for list in [
+            &["list-sessions"][..],
+            &["new-window", "-t", "$0:"],
+            &["kill-session", "-t", "$1"],
+        ] {
+            assert!(!may_start_server(&args(list)), "{list:?}");
+        }
     }
 
     #[test]

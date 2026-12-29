@@ -20,6 +20,7 @@ mod motd;
 mod netio;
 mod netstatic;
 mod ping;
+mod scope;
 mod secrets;
 mod task;
 mod terminal;
